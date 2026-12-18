@@ -32,9 +32,9 @@ To load a binary into RAM and execute it, use this command:
 
 ```bash
 # SRAM only (limited to 8 KiB)
-python3 '/zram/infinity6-re/ak3918_uart_loader.py'  send <path-to-binary>  --addr 0x49000000 --run
+python3 ak3918_uart_loader.py send <path-to-binary>  --addr 0x49000000 --run
 # DDR (requires DDR init image to be loaded first)
-python3 '/zram/infinity6-re/ak3918_uart_loader.py'  send <path-to-binary>  --addr 0x80000000 --run
+python3 ak3918_uart_loader.py  send <path-to-binary>  --addr 0x80000000 --run
 ```
 
 > [!WARNING]
