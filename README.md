@@ -1,8 +1,8 @@
 # ak3918-tools
 
-Tools for unbricking and accessing the UART BootROM within Anyka AK3918 SoC's such as for the Anyka AK3918AV130.
+Open replacements for Anyka's Windows only `Anyka_Uart_Burn_Tool.exe` and `Anyka_USB_Burn_Tool.exe` tools intended for unbricking and accessing the USB/UART BootROM within Anyka AK3918 SoC's such as for the Anyka AK3918AV130 or AK3918EN330.
 
-By default you can only download images over USB if the SPI flash gets corrupted, but the BootROM has a hidden undocumented UART
+When a Anyka based device is unable to boot, normally it exposes a USB recovery mode (`2c91:0a00 ANYKA DESIGNE`) to be able to boot a small loader image (like a SPL) to initialise the DDR and then recover the device from there, however there is also a undocumented UART
 mode where after entering a password, you can upload whatever code you want over UART (including to DDR after initialising it.)
 
 ## How is this possible?
@@ -10,8 +10,8 @@ mode where after entering a password, you can upload whatever code you want over
 This was done by dumping the ~32 KB BootROM over the stock vendor U-Boot using `md.b 0x0 0x8000`, then using
 [uboot-mdb-dump](https://github.com/gmbnomis/uboot-mdb-dump) to turn the dump into a binary and then analysing the binary in Ghidra. 
 
-Later it turned out the password was just `kkk` and you got in, i am unsure if it does apply it other AK3918 SoC's but if it does then
-it's a universal UART entrypoint for Anyka SoC's to recover them over UART.
+Later it turned out the password was just `kkk` and you got in, other AK3918 SoC's appear to follow the same password but different later prompts
+so it's a universal UART entrypoint for Anyka SoC's to recover them over UART.
 
 ## Usage
 
@@ -41,7 +41,7 @@ python3 ak3918_uart_loader.py  send <path-to-binary>  --addr 0x80000000 --run
 > To use DDR (addresses `0x80000000` or higher), you will need to initialize the DDR first by dumping the DDR init pattern off your camera image, otherwaise
 > you are limited to a 8 KiB image loaded to SRAM at address `0x49000000`.
 >
-> Currently a prebuilt one exists for the AK3918AV130, adding patterns for other SoCs will be welcome within a PR.
+> Currently a prebuilt one exists for the AK3918AV130, AK3918EV330 and AK3918EN080 (a rebadge of the AK3918EV330), adding patterns for other SoCs will be welcome within a PR.
 
 ## License
 

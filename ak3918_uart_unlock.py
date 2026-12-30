@@ -23,6 +23,7 @@ import errno
 import os
 import select
 import sys
+import time
 
 try:
     import serial
@@ -34,15 +35,29 @@ DEFAULT_BAUD = 115200
 DEFAULT_PASSWORD = b"kkk"
 
 PROMPT = b"Wait input passw"
-SHELL_PROMPT = b"H322LS_UART_BOOT>#"
+# Different AK3918 BootROM variants use different prefixes but all end in
+# UART_BOOT># (H322LS, SunH3B, SUNDANCEH3B, ...).
+SHELL_PROMPT = b"UART_BOOT>#"
+MASSBOOT_PROMPT = b"Massboot>#"
+
 SUCCESS = b"-> -> ->"
 FAIL_WRONG = b"wrong"
-FAIL_TIMEOUT = b"Timout."
+FAIL_TIMEOUT = b"Timout"
+PASSWORD_CHAR_DELAY = 0.01
 
 
 def write_all(stream, data: bytes) -> None:
     stream.write(data)
     stream.flush()
+
+
+def write_slow(stream, data: bytes) -> None:
+    # Some BootROM variants drop bytes sent in a single UART FIFO batch, so
+    # feed the password one character at a time like a human typing it.
+    for byte in data:
+        stream.write(bytes([byte]))
+        stream.flush()
+        time.sleep(PASSWORD_CHAR_DELAY)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -103,10 +118,18 @@ def run(args: argparse.Namespace) -> int:
 
                     if state == "waiting_for_prompt":
                         buf.extend(data)
-                        if PROMPT in buf:
+                        if MASSBOOT_PROMPT in buf and PROMPT not in buf:
+                            print(
+                                "[unlock] failed: device is already at the massboot "
+                                "shell (password gate timed out; reset the camera)",
+                                file=sys.stderr,
+                            )
+                            if not args.retry:
+                                return 1
                             buf.clear()
-                            ser.write(password)
-                            ser.flush()
+                        elif PROMPT in buf:
+                            buf.clear()
+                            write_slow(ser, password)
                             print(
                                 f"\n[unlock] password prompt detected -> sent {password!r}",
                                 file=sys.stderr,
@@ -136,7 +159,11 @@ def run(args: argparse.Namespace) -> int:
                                 )
                             else:
                                 return 0
-                        elif FAIL_WRONG in buf or FAIL_TIMEOUT in buf:
+                        elif (
+                            FAIL_WRONG in buf
+                            or FAIL_TIMEOUT in buf
+                            or MASSBOOT_PROMPT in buf
+                        ):
                             reason = (
                                 "wrong password"
                                 if FAIL_WRONG in buf

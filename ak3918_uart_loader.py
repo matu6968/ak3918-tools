@@ -39,6 +39,7 @@ Examples:
 import argparse
 import errno
 import os
+import re
 import select
 import struct
 import sys
@@ -50,11 +51,19 @@ except ImportError:
     sys.exit("pyserial is required: python3 -m pip install pyserial")
 
 PROMPT = b"Wait input passw"
-SHELL_PROMPT = b"H322LS_UART_BOOT>#"
+# Different AK3918 BootROM variants use different prefixes but all end in
+# UART_BOOT># (H322LS, SunH3B, SUNDANCEH3B, ...).
+SHELL_PROMPT = b"UART_BOOT>#"
+MASSBOOT_PROMPT = b"Massboot>#"
 PASSWORD_OK = b"-> -> ->"
 PASSWORD_WRONG = b"wrong"
-PASSWORD_TIMEOUT = b"Timout."
-INPUT_ADDR = b"Input addr(0x80000000):"
+PASSWORD_TIMEOUT = b"Timout"
+# AV130 prints "Input addr(0x80000000):"; other variants (e.g. AK3918EN080)
+# insert a command word such as "Input down addr(0x80000000):" or
+# "Input go addr(0x80000000):".
+INPUT_ADDR_PROMPT = re.compile(
+    rb"Input[^\r\n:]*addr\s*\(0x[0-9A-Fa-f]+\):"
+)
 SELECT_FILE = b"Select file:"
 DOWN_OK = b"Down OK!"
 DOWN_FAIL = b"Down Fail!"
@@ -109,17 +118,28 @@ class BootROM:
             self.rx.extend(data)
         return len(data)
 
+    def _find_token(self, tok):
+        if isinstance(tok, (bytes, bytearray)):
+            idx = self.rx.find(tok)
+            if idx == -1:
+                return None
+            return bytes(tok), idx + len(tok)
+        match = tok.search(self.rx)
+        if match is None:
+            return None
+        return match.group(0), match.end()
+
     def wait_for(self, tokens, timeout, echo=None):
         deadline = time.monotonic() + timeout
         while True:
             for tok in tokens:
-                idx = self.rx.find(tok)
-                if idx != -1:
-                    end = idx + len(tok)
+                found = self._find_token(tok)
+                if found is not None:
+                    matched, end = found
                     out = bytes(self.rx[:end])
                     del self.rx[:end]
                     self._echo(out, echo)
-                    return tok, out
+                    return matched, out
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 out = bytes(self.rx)
@@ -130,6 +150,36 @@ class BootROM:
                     f"timeout waiting for {tokens!r}; received {tail!r}"
                 )
             self._read_available(min(remaining, 0.05))
+
+    def wait_for_settle(self, tokens, timeout, quiet=0.12, echo=None):
+        """Wait for one of tokens, or for unknown prompt output to go quiet."""
+        deadline = time.monotonic() + timeout
+        saw_activity = bool(self.rx)
+        last_rx = time.monotonic()
+        while True:
+            for tok in tokens:
+                found = self._find_token(tok)
+                if found is not None:
+                    matched, end = found
+                    out = bytes(self.rx[:end])
+                    del self.rx[:end]
+                    self._echo(out, echo)
+                    return matched, out
+            now = time.monotonic()
+            if saw_activity and now - last_rx >= quiet:
+                out = bytes(self.rx)
+                self.rx.clear()
+                self._echo(out, echo)
+                return None, out
+            if now >= deadline:
+                out = bytes(self.rx)
+                self.rx.clear()
+                self._echo(out, echo)
+                return None, out
+            got = self._read_available(min(deadline - now, 0.03))
+            if got:
+                saw_activity = True
+                last_rx = time.monotonic()
 
     def read_exact(self, length, timeout):
         buf = bytearray()
@@ -195,6 +245,12 @@ class BootROM:
                 self.wait_for([SHELL_PROMPT], 0, echo=echo)
                 status("BootROM shell already active")
                 return
+            if MASSBOOT_PROMPT in self.rx:
+                self.wait_for([MASSBOOT_PROMPT], 0, echo=echo)
+                raise BootROMError(
+                    "device is at the massboot shell, not the UART boot shell "
+                    "(password gate already timed out; reset the camera and retry)"
+                )
             if PROMPT in self.rx:
                 self._answer_password(echo)
                 return
@@ -206,19 +262,31 @@ class BootROM:
                 # already at the unlocked shell, that becomes an unknown
                 # command ("Err Comm") followed by a fresh shell prompt.
                 status("No boot output yet; sending unlock probe")
-                self.ser.write(self.password + b"\r")
-                self.ser.flush()
+                self._write_slow(self.password + b"\r")
                 nudged_shell = True
         raise BootROMError(
             "did not see password prompt or boot shell prompt "
             "(start the script before reset, or power-cycle the camera)"
         )
 
+    def _write_slow(self, data, echo=None):
+        # The BootROM input routines can drop bytes when several arrive in one
+        # UART FIFO batch, so feed short interactive input one byte at a time.
+        if isinstance(data, str):
+            data = data.encode()
+        for b in data:
+            self.ser.write(bytes([b]))
+            self.ser.flush()
+            if self.char_delay:
+                time.sleep(self.char_delay)
+        self._echo(data, echo)
+
     def _answer_password(self, echo):
         status("BootROM password prompt detected -> sending unlock key")
         self.wait_for([PROMPT], 0, echo=echo)
-        self.ser.write(self.password)
-        self.ser.flush()
+        # Send the password slowly as well: some variants (e.g. AK3918EN080)
+        # drop characters if all three bytes arrive in a single FIFO batch.
+        self._write_slow(self.password)
         tok, _ = self.wait_for(
             [SHELL_PROMPT, PASSWORD_OK, PASSWORD_WRONG, PASSWORD_TIMEOUT],
             timeout=3.0,
@@ -228,19 +296,14 @@ class BootROM:
             raise BootROMError(f"BootROM rejected password: {tok.decode()}")
         if tok == PASSWORD_OK:
             self.wait_for([SHELL_PROMPT], timeout=3.0, echo=echo)
-        status("BootROM unlocked -> H322LS_UART_BOOT shell ready")
+        status("BootROM unlocked -> UART_BOOT shell ready")
 
     def send_line(self, line, echo=None):
         if isinstance(line, str):
             line = line.encode()
         # The BootROM line input routine only consumes the first byte of each
         # UART FIFO batch, so feed command/address lines one byte at a time.
-        for b in line + b"\r":
-            self.ser.write(bytes([b]))
-            self.ser.flush()
-            if self.char_delay:
-                time.sleep(self.char_delay)
-        self._echo(line + b"\r", echo)
+        self._write_slow(line + b"\r", echo)
 
     def download(
         self,
@@ -261,9 +324,12 @@ class BootROM:
             f"Preparing download: {len(payload)} payload bytes to 0x{addr:08x}"
         )
         self.send_line("download", echo)
-        self.wait_for([INPUT_ADDR], timeout=2.0, echo=echo)
+        self.wait_for([INPUT_ADDR_PROMPT], timeout=2.0, echo=echo)
         self.send_line(f"{addr:08x}", echo)
-        self.wait_for([SELECT_FILE], timeout=2.0, echo=echo)
+        # AV130 prints "Select file:". Other BootROM revisions may print a
+        # different file prompt; in that case wait for its output to settle
+        # before starting the raw frame.
+        self.wait_for_settle([SELECT_FILE], timeout=2.0, echo=echo)
 
         checksum = sum(payload) & 0xFFFF
         total_len = len(payload) + 6
@@ -314,7 +380,7 @@ class BootROM:
             raise ValueError("jump address must be 4-byte aligned")
         status(f"Jumping to payload at 0x{addr:08x}")
         self.send_line("go", echo)
-        self.wait_for([INPUT_ADDR], timeout=2.0, echo=echo)
+        self.wait_for([INPUT_ADDR_PROMPT], timeout=2.0, echo=echo)
         self.send_line(f"{addr:08x}", echo)
 
         if run_time <= 0:
@@ -328,10 +394,17 @@ class BootROM:
                 self._echo(out, echo)
                 status("Payload returned to BootROM shell")
                 return
-            if self.rx:
-                out = bytes(self.rx)
-                self.rx.clear()
+            # Stream output while keeping enough tail to match a prompt that
+            # arrives split across serial reads.
+            keep = len(SHELL_PROMPT) - 1
+            if len(self.rx) > keep:
+                out = bytes(self.rx[:-keep])
+                del self.rx[:-keep]
                 self._echo(out, echo)
+        if self.rx:
+            out = bytes(self.rx)
+            self.rx.clear()
+            self._echo(out, echo)
 
     def upload(self, addr, length, echo=None, timeout=None):
         if addr & 3 or length & 3:
@@ -500,7 +573,7 @@ def run_ddr_init(dev, echo, args):
     if not ok:
         raise BootROMError("DDR init helper download failed")
     status("DDR2 init helper loaded -> running register script from SRAM")
-    dev.go(0x48000000, echo=echo, run_time=10.0)
+    dev.go(0x48000000, echo=echo, run_time=30.0)
     status("DDR2 initialization complete (64 MiB at 0x80000000)")
 
 
@@ -612,6 +685,149 @@ def cmd_ddrinit(args):
         dev.close()
 
 
+def cmd_spidump(args):
+    payload_path = args.payload or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "prebuilt",
+        "ak3918ev330",
+        "spi_dump.bin",
+    )
+    if not os.path.exists(payload_path):
+        raise BootROMError(f"SPI dump payload not found: {payload_path}")
+    with open(payload_path, "rb") as f:
+        payload = f.read()
+    if args.size <= 0:
+        raise BootROMError("dump size must be positive")
+
+    echo = None if args.quiet else (lambda data: sys.stdout.buffer.write(data) or sys.stdout.buffer.flush())
+    dev = BootROM(
+        args.port, args.baudrate, args.password.encode(), char_delay=args.char_delay
+    )
+    try:
+        if args.unlock:
+            dev.unlock(timeout=args.unlock_timeout, echo=echo)
+        ok = dev.download(
+            0x48000000,
+            payload,
+            echo=echo,
+            chunk_size=args.chunk_size,
+            chunk_delay=args.chunk_delay,
+        )
+        if not ok:
+            raise BootROMError("SPI dump payload download failed")
+
+        status(f"Using SPI dump payload: {payload_path} ({len(payload)} bytes)")
+        status("Starting SPI flash dump over UART")
+        status("Remove any SPI flash short now; payload waits 10s before reading")
+        dev.send_line("go", echo=echo)
+        dev.wait_for([INPUT_ADDR_PROMPT], timeout=2.0, echo=echo)
+        dev.send_line("48000000", echo=echo)
+        dev.wait_for([b"SPID"], timeout=5.0, echo=echo)
+        status("Payload started; waiting for 10s pre-read delay and first flash bytes...")
+
+        wire_time = args.size * 10.0 / max(1, dev.ser.baudrate)
+        deadline = time.monotonic() + max(60.0, wire_time * 2.0 + 60.0)
+        written = 0
+        last_progress = 0.0
+        with open(args.output, "wb") as out:
+            while written < args.size:
+                if not dev.rx:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise BootROMError(
+                            f"timeout reading SPI flash; got {written}/{args.size} bytes"
+                        )
+                    dev._read_available(min(remaining, 0.05))
+                    continue
+                take = min(len(dev.rx), args.size - written)
+                out.write(bytes(dev.rx[:take]))
+                out.flush()
+                del dev.rx[:take]
+                written += take
+                now = time.monotonic()
+                if written >= args.size or now - last_progress >= 1.0:
+                    status(
+                        f"Reading SPI flash {written}/{args.size} bytes "
+                        f"({written * 100 // args.size}%)"
+                    )
+                    last_progress = now
+        dev.wait_for([SHELL_PROMPT], timeout=10.0, echo=echo)
+        status(f"Wrote {written} bytes to {args.output}")
+        return 0
+    finally:
+        dev.close()
+
+
+def cmd_spiwrite(args):
+    payload_path = args.payload or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "prebuilt",
+        "ak3918ev330",
+        "spi_write.bin",
+    )
+    if not os.path.exists(payload_path):
+        raise BootROMError(f"SPI write payload not found: {payload_path}")
+    with open(payload_path, "rb") as f:
+        payload = f.read()
+    with open(args.file, "rb") as f:
+        image = f.read()
+    if not image:
+        raise BootROMError("flash image is empty")
+    flash_size = 0x800000
+    if len(image) > flash_size:
+        raise BootROMError(f"flash image too large: {len(image)} > {flash_size}")
+    if len(image) < flash_size:
+        image += b"\xff" * (flash_size - len(image))
+
+    echo = None if args.quiet else (lambda data: sys.stdout.buffer.write(data) or sys.stdout.buffer.flush())
+    dev = BootROM(
+        args.port, args.baudrate, args.password.encode(), char_delay=args.char_delay
+    )
+    try:
+        if args.unlock:
+            dev.unlock(timeout=args.unlock_timeout, echo=echo)
+        ok = dev.download(
+            0x48000000,
+            payload,
+            echo=echo,
+            chunk_size=args.chunk_size,
+            chunk_delay=args.chunk_delay,
+        )
+        if not ok:
+            raise BootROMError("SPI write payload download failed")
+
+        status(f"Using SPI write payload: {payload_path} ({len(payload)} bytes)")
+        status("Remove any SPI flash short now; payload waits 10s then erases flash")
+        dev.send_line("go", echo=echo)
+        dev.wait_for([INPUT_ADDR_PROMPT], timeout=2.0, echo=echo)
+        dev.send_line("48000000", echo=echo)
+        dev.wait_for([b"WPSI"], timeout=5.0, echo=echo)
+        status("SPI writer started; waiting for chip erase to finish...")
+        dev.wait_for([b"WRDY"], timeout=180.0, echo=echo)
+        status(f"Sending {len(image)} bytes to flash over UART...")
+
+        total = len(image)
+        last_progress = 0.0
+        for offset in range(0, total, 256):
+            chunk = image[offset : offset + 256]
+            dev.ser.write(chunk)
+            dev.ser.flush()
+            sent = offset + len(chunk)
+            now = time.monotonic()
+            if sent >= total or now - last_progress >= 1.0:
+                status(
+                    f"Writing SPI flash {sent}/{total} bytes "
+                    f"({sent * 100 // total}%)"
+                )
+                last_progress = now
+        dev.wait_for([b"WDUN"], timeout=60.0, echo=echo)
+        dev.wait_for([SHELL_PROMPT], timeout=10.0, echo=echo)
+        status(f"Wrote {len(image)} bytes to SPI flash from {args.file}")
+        return 0
+    finally:
+        dev.close()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Send/read payloads via AK3918AV130 BootROM UART shell"
@@ -648,6 +864,36 @@ def main():
     )
     common_args(p_ddr)
     p_ddr.set_defaults(func=cmd_ddrinit)
+
+    p_spi = sub.add_parser(
+        "spidump", help="dump SPI NOR flash using the EV330 UART flash-reader payload"
+    )
+    common_args(p_spi)
+    p_spi.add_argument("output", help="output raw flash file")
+    p_spi.add_argument(
+        "--size",
+        type=parse_int,
+        default=0x800000,
+        help="bytes to dump from flash offset 0 (default: 0x800000)",
+    )
+    p_spi.add_argument(
+        "--payload",
+        default=None,
+        help="override the SPI dump payload binary",
+    )
+    p_spi.set_defaults(func=cmd_spidump)
+
+    p_spiw = sub.add_parser(
+        "spiwrite", help="erase and write SPI NOR flash using the EV330 writer payload"
+    )
+    common_args(p_spiw)
+    p_spiw.add_argument("file", help="raw 8 MiB flash image to write")
+    p_spiw.add_argument(
+        "--payload",
+        default=None,
+        help="override the SPI write payload binary",
+    )
+    p_spiw.set_defaults(func=cmd_spiwrite)
 
     args = parser.parse_args()
     try:
